@@ -8,10 +8,17 @@ function toNumber(value: unknown, depth = 0): number | null {
     return Number.isFinite(value) ? value : null;
   }
   if (typeof value === 'string') {
-    const cleaned = value
-      .replace(/[€%\s]/g, '')
-      .replace(',', '.')
-      .replace(/[^\d.-]/g, '');
+    let rawClean = value.replace(/[€%\s]/g, '');
+    if (rawClean.includes(',') && rawClean.includes('.')) {
+      if (rawClean.lastIndexOf(',') > rawClean.lastIndexOf('.')) {
+        rawClean = rawClean.replace(/\./g, '').replace(',', '.');
+      } else {
+        rawClean = rawClean.replace(/,/g, '');
+      }
+    } else {
+      rawClean = rawClean.replace(',', '.');
+    }
+    const cleaned = rawClean.replace(/[^\d.-]/g, '');
     if (!cleaned || cleaned === '-' || cleaned === '.') return null;
     const parsed = Number.parseFloat(cleaned);
     return Number.isFinite(parsed) ? parsed : null;
@@ -355,8 +362,101 @@ function extractBrand(
   return scanObjectForBrand(raw);
 }
 
+const CONDITIONAL_PROMO_TEXT_REGEX =
+  /spendi|soglia|minimo|minima|almeno|ogni\s+\d|acquistando|acquista\s+\d|comprando|compra\s+\d|con\s+\d+\s*(?:pz|pezz|prodott|confezion|bottigl|lattin|scatol|pacc)|su\s+(?:una\s+)?spesa|di\s+spesa|buon[oi]|voucher|coupon|cashback|rimbors|carrello|punti|raccolta|regal[oi]|omaggi[oi]|gratuit|\b[2-9]\s*[x×]\s*[1-9]\b|prendi\s+\d+\s+paghi|second[oa]\s+pezz|dalla\s+seconda|a\s+partire\s+da/i;
+
+const CONDITIONAL_PROMO_QTY_KEYS = [
+  'minQty',
+  'minQuantity',
+  'minPieces',
+  'minItems',
+  'requiredQty',
+  'requiredQuantity',
+  'bundleQty',
+  'stepQty',
+  'buyQty',
+  'qtyRequired',
+  'multiBuy',
+  'min_qty',
+  'min_quantity',
+  'min_pieces',
+  'quantita_minima',
+  'multiple',
+  'multiplicity',
+  'packQty',
+];
+
+const CONDITIONAL_PROMO_AMOUNT_KEYS = [
+  'minAmount',
+  'minSpend',
+  'minPurchase',
+  'threshold',
+  'thresholdAmount',
+  'min_amount',
+  'min_spend',
+  'threshold_amount',
+  'soglia',
+  'importo_minimo',
+  'voucherAmount',
+  'couponAmount',
+  'cashbackAmount',
+];
+
+function isConditionalPromoText(text: string): boolean {
+  if (!text) return false;
+  return CONDITIONAL_PROMO_TEXT_REGEX.test(text);
+}
+
+function isConditionalPromoObject(obj: Record<string, unknown> | null): boolean {
+  if (!obj) return false;
+
+  for (const key of CONDITIONAL_PROMO_QTY_KEYS) {
+    if (key in obj) {
+      const val = toNumber(obj[key]);
+      if (val !== null && val > 1) return true;
+    }
+  }
+
+  for (const key of CONDITIONAL_PROMO_AMOUNT_KEYS) {
+    if (key in obj) {
+      const val = toNumber(obj[key]);
+      if (val !== null && val > 0) return true;
+    }
+  }
+
+  const textFields = [
+    obj.type,
+    obj.kind,
+    obj.promoType,
+    obj.discountType,
+    obj.mechanic,
+    obj.rule,
+    obj.category,
+    obj.name,
+    obj.title,
+    obj.label,
+    obj.description,
+    obj.text,
+    obj.promoDescription,
+    obj.promoLabel,
+    obj.discountLabel,
+    obj.badgeLabel,
+  ];
+  for (const field of textFields) {
+    if (typeof field === 'string' && isConditionalPromoText(field)) {
+      return true;
+    }
+  }
+
+  if (obj.isCoupon === true || obj.isVoucher === true || obj.isBundle === true || obj.isMultiBuy === true) {
+    return true;
+  }
+
+  return false;
+}
+
 function parsePercentFromText(text: string): number | null {
-  if (!text) return null;
+  if (!text || isConditionalPromoText(text)) return null;
   const match =
     text.match(/(?:sconto|promo|ribasso|risparmi[oa]?)\s*:?\s*-?\s*(\d{1,2})\s*%/i) ||
     text.match(/-\s*(\d{1,2})\s*%/) ||
@@ -368,38 +468,10 @@ function parsePercentFromText(text: string): number | null {
   return null;
 }
 
-function parseEuroDiscountFromText(text: string): number | null {
-  if (!text) return null;
-  const match =
-    text.match(
-      /(?:sconto|risparmi[oa]?|taglio\s*prezzo|ribasso|-)\s*(?:di\s*)?€?\s*(\d+(?:[.,]\d{1,2})?)\s*€/i,
-    ) ||
-    text.match(
-      /(?:sconto|risparmi[oa]?|taglio\s*prezzo|ribasso|-)\s*(?:di\s*)?€\s*(\d+(?:[.,]\d{1,2})?)/i,
-    ) ||
-    text.match(/€?\s*(\d+(?:[.,]\d{1,2})?)\s*€\s*(?:di\s+sconto|in\s+meno|off)/i) ||
-    text.match(/€\s*(\d+(?:[.,]\d{1,2})?)\s*(?:di\s+sconto|in\s+meno|off)/i);
-  if (match?.[1]) {
-    const num = Number.parseFloat(match[1].replace(',', '.'));
-    if (Number.isFinite(num) && num > 0) return num;
-  }
-  return null;
-}
-
-function parseStandaloneEuroInPromo(text: string): number | null {
-  const trimmed = text.trim();
-  if (!trimmed || !trimmed.includes('€')) return null;
-  if (/\/\s*(kg|l|lt|pz|hg|g|ml)|\bal\s+(kg|litro|pz)/i.test(trimmed)) return null;
-  const match = trimmed.match(/^-?\s*€?\s*(\d+(?:[.,]\d{1,2})?)\s*€?$/);
-  if (match?.[1]) {
-    const num = Number.parseFloat(match[1].replace(',', '.'));
-    if (Number.isFinite(num) && num > 0) return num;
-  }
-  return null;
-}
-
 const PROMO_CONTAINER_REGEX =
   /^(promo|promos|active_?promo|active_?promos|applied_?promo|promo_?info|promo_?infos|promo_?detail|promo_?details|promotion|promotions|active_?promotions|applied_?promotions|promotion_?info|discount|discounts|sconto|sconti|offer|offers|campaign|campaigns|badge|badges|sticker|stickers|price_?info|price_?detail|price_?details)$/i;
+const PRICE_CONTAINER_REGEX =
+  /^(pricing|prices|price_?info|price_?detail|price_?details|infos|info|product_?infos)$/i;
 const NON_DISCOUNT_KEY_REGEX =
   /vat|iva|tax|aliquota|alcohol|alcol|cacao|cocoa|fat|grassi|sugar|zuccher|weight|peso|margin|commission|fee/i;
 const PERCENT_UNIT_REGEX = /percent|perc|pct|%/i;
@@ -431,6 +503,9 @@ function scanForDiscountPercent(
   }
 
   const obj = node as Record<string, unknown>;
+  if (inPromoContext && isConditionalPromoObject(obj)) {
+    return null;
+  }
   const objUnitType = [
     obj.type,
     obj.discountType,
@@ -500,97 +575,14 @@ function scanForDiscountPercent(
   return null;
 }
 
-function scanForEuroDiscountAmount(
-  node: unknown,
-  inPromoContext: boolean,
-  depth = 0,
-  seen = new Set<unknown>(),
-): number | null {
-  if (depth > 4 || node === null || node === undefined) return null;
-
-  if (typeof node === 'string') {
-    return inPromoContext ? parseEuroDiscountFromText(node) : null;
-  }
-
-  if (typeof node !== 'object') return null;
-  if (seen.has(node)) return null;
-  seen.add(node);
-
-  if (Array.isArray(node)) {
-    for (const item of node) {
-      const found = scanForEuroDiscountAmount(item, inPromoContext, depth + 1, seen);
-      if (found !== null) return found;
-    }
-    return null;
-  }
-
-  const obj = node as Record<string, unknown>;
-  const objUnitType = [
-    obj.type,
-    obj.discountType,
-    obj.promoType,
-    obj.kind,
-    obj.unit,
-    obj.measureUnit,
-    obj.symbol,
-    obj.currency,
-    obj.discountUnit,
-    obj.valueType,
-  ]
-    .filter((v) => typeof v === 'string')
-    .join(' ');
-  const objIsAmountType =
-    AMOUNT_UNIT_REGEX.test(objUnitType) && !PERCENT_UNIT_REGEX.test(objUnitType);
-
-  for (const [key, val] of Object.entries(obj)) {
-    if (NON_DISCOUNT_KEY_REGEX.test(key)) continue;
-
-    if (typeof val === 'string' && val.includes('€')) {
-      const eur =
-        parseEuroDiscountFromText(val) ??
-        (inPromoContext && !/price|prezzo|um|unit|kg|litro/i.test(key)
-          ? parseStandaloneEuroInPromo(val)
-          : null);
-      if (eur !== null) return eur;
-    }
-
-    const isExplicitEuroOffKey =
-      /^(discount_?amount|amount_?off|sconto_?euro|discount_?euro|euro_?discount|saving_?amount)$/i.test(
-        key,
-      ) ||
-      (inPromoContext &&
-        objIsAmountType &&
-        /^(value|val|discount|sconto|amount)$/i.test(key));
-
-    if (isExplicitEuroOffKey) {
-      const num = toNumber(val);
-      if (num !== null && num > 0) return num;
-    }
-  }
-
-  for (const [key, val] of Object.entries(obj)) {
-    if (
-      NON_DISCOUNT_KEY_REGEX.test(key) ||
-      /img|image|photo|pict|thumb|media|url/i.test(key)
-    ) {
-      continue;
-    }
-    const childContext = inPromoContext || PROMO_CONTAINER_REGEX.test(key);
-    const found = scanForEuroDiscountAmount(val, childContext, depth + 1, seen);
-    if (found !== null) return found;
-  }
-
-  return null;
-}
-
 const PROMO_PRICE_KEY_REGEX =
-  /^(final_?price|selling_?price|promo_?price|price_?promo|discounted_?price|price_?discounted|discount_?price|price_?discount|price_?with_?promo|price_?with_?discount|with_?discount_?price|price_?after_?discount|price_?after_?promo|after_?promo_?price|price_?in_?promo|in_?promo_?price|price_?on_?sale|on_?sale_?price|offer_?price|price_?offer|sale_?price|special_?price|reduced_?price|effective_?price|actual_?price|net_?price|current_?price|new_?price|best_?price|low_?price|lower_?price|min_?price|fidelity_?price|price_?fidelity|club_?price|price_?club|card_?price|price_?card|prezzo_?promo|prezzo_?scontato|prezzo_?finale|prezzo_?offerta|prezzo_?in_?offerta|prezzo_?netto|prezzo_?attuale|prezzo_?speciale|prezzo_?ridotto|prezzo_?fidelity|prezzo_?carta|amount_?after|final)$/i;
+  /^(final_?price|selling_?price|promo_?price|price_?promo|discounted_?price|price_?discounted|price_?with_?promo|price_?with_?discount|with_?discount_?price|price_?after_?discount|price_?after_?promo|after_?promo_?price|price_?in_?promo|in_?promo_?price|price_?on_?sale|on_?sale_?price|offer_?price|price_?offer|sale_?price|special_?price|reduced_?price|effective_?price|actual_?price|net_?price|current_?price|new_?price|fidelity_?price|price_?fidelity|club_?price|price_?club|card_?price|price_?card|prezzo_?promo|prezzo_?scontato|prezzo_?finale|prezzo_?offerta|prezzo_?in_?offerta|prezzo_?netto|prezzo_?attuale|prezzo_?speciale|prezzo_?ridotto|prezzo_?fidelity|prezzo_?carta)$/i;
 const LIST_PRICE_KEY_REGEX =
   /^(list_?price|original_?price|full_?price|old_?price|base_?price|gross_?price|standard_?price|regular_?price|price_?no_?promo|price_?before_?promo|price_?before_?discount|prezzo_?listino|prezzo_?barrato|crossed_?price|strike_?price|price_?orig|orig_?price)$/i;
 
 function scanForPrices(
   node: unknown,
-  inPromoContext: boolean,
+  inPriceContext: boolean,
   promoCandidates: number[],
   listCandidates: number[],
   depth = 0,
@@ -604,24 +596,31 @@ function scanForPrices(
 
   if (Array.isArray(node)) {
     for (const item of node) {
-      scanForPrices(item, inPromoContext, promoCandidates, listCandidates, depth + 1, seen);
+      scanForPrices(item, inPriceContext, promoCandidates, listCandidates, depth + 1, seen);
     }
     return;
   }
 
   const obj = node as Record<string, unknown>;
+  if (depth > 0 && isConditionalPromoObject(obj)) {
+    return;
+  }
+
   for (const [key, val] of Object.entries(obj)) {
     if (
       NON_DISCOUNT_KEY_REGEX.test(key) ||
       /^(um|unit)$/i.test(key) ||
-      /price_?um|um_?price|per_?um|unit_?price|per_?kg|price_?kg|liter|litro|img|image|photo|url|id$/i.test(
+      /price_?um|um_?price|per_?um|unit_?price|per_?kg|price_?kg|liter|litro|img|image|photo|url|id$|badge|sticker|campaign|coupon|voucher|cashback/i.test(
         key,
       )
     ) {
       continue;
     }
 
-    if (PROMO_PRICE_KEY_REGEX.test(key) || (inPromoContext && /^(price|prezzo|selling)$/i.test(key))) {
+    if (
+      PROMO_PRICE_KEY_REGEX.test(key) &&
+      (depth === 0 || inPriceContext || /^((?:final|selling|promo|discounted|fidelity)_?price|prezzo_?(?:promo|scontato|finale))$/i.test(key))
+    ) {
       const num = toNumber(val);
       if (num !== null && num > 0) promoCandidates.push(num);
     } else if (LIST_PRICE_KEY_REGEX.test(key)) {
@@ -630,8 +629,10 @@ function scanForPrices(
     }
 
     if (val && typeof val === 'object') {
-      const childPromoContext = inPromoContext || PROMO_CONTAINER_REGEX.test(key);
-      scanForPrices(val, childPromoContext, promoCandidates, listCandidates, depth + 1, seen);
+      const childPriceContext = inPriceContext || PRICE_CONTAINER_REGEX.test(key);
+      if (childPriceContext || depth === 0 || PROMO_CONTAINER_REGEX.test(key)) {
+        scanForPrices(val, childPriceContext, promoCandidates, listCandidates, depth + 1, seen);
+      }
     }
   }
 }
@@ -827,6 +828,7 @@ export function normalizeIperalProduct(
     asRecord(raw.priceInfo) ??
     asRecord(raw.priceDetail);
   const promoObj = asRecord(raw.promo) ?? asRecord(raw.promotions) ?? asRecord(raw.offer);
+  const unitPromoObj = promoObj && !isConditionalPromoObject(promoObj) ? promoObj : null;
   const detailsObj = asRecord(raw.details);
   const containers = [infos, pricing, promoObj, detailsObj];
 
@@ -856,6 +858,16 @@ export function normalizeIperalProduct(
   const deepListPrices: number[] = [];
   scanForPrices(raw, false, deepPromoPrices, deepListPrices);
 
+  const promoObjPriceCandidate = (() => {
+    if (!unitPromoObj) return null;
+    const p = toNumber(unitPromoObj.price);
+    const orig = firstValidNumber([unitPromoObj.originalPrice, unitPromoObj.listPrice]);
+    if (p !== null && p > 0 && orig !== null && orig > p + 0.009) {
+      return p;
+    }
+    return null;
+  })();
+
   const promoOrSellingPrice =
     firstValidNumber([
       raw.finalPrice,
@@ -867,7 +879,6 @@ export function normalizeIperalProduct(
       raw.discountedPrice,
       raw.discounted_price,
       raw.priceDiscounted,
-      raw.priceDiscount,
       raw.priceWithPromo,
       raw.offerPrice,
       raw.salePrice,
@@ -880,11 +891,11 @@ export function normalizeIperalProduct(
       pricing?.promoPrice,
       pricing?.pricePromo,
       pricing?.discountedPrice,
-      promoObj?.price,
-      promoObj?.promoPrice,
-      promoObj?.pricePromo,
-      promoObj?.finalPrice,
-      promoObj?.discountedPrice,
+      unitPromoObj?.promoPrice,
+      unitPromoObj?.pricePromo,
+      unitPromoObj?.finalPrice,
+      unitPromoObj?.discountedPrice,
+      promoObjPriceCandidate,
       infos?.promoPrice,
       infos?.pricePromo,
       infos?.finalPrice,
@@ -914,8 +925,8 @@ export function normalizeIperalProduct(
       pricing?.fullPrice,
       pricing?.oldPrice,
       pricing?.basePrice,
-      promoObj?.originalPrice,
-      promoObj?.listPrice,
+      unitPromoObj?.originalPrice,
+      unitPromoObj?.listPrice,
       infos?.originalPrice,
       infos?.listPrice,
     ]) ?? (deepListPrices.length > 0 ? Math.max(...deepListPrices) : null);
@@ -952,7 +963,6 @@ export function normalizeIperalProduct(
 
   let price: number | null = effectivePromoPrice ?? rawMainPrice ?? baseOrListPrice;
   let originalPrice: number | null = baseOrListPrice;
-  let appliedEuroDiscount = false;
 
   if (
     effectivePromoPrice !== null &&
@@ -962,19 +972,6 @@ export function normalizeIperalProduct(
   ) {
     price = effectivePromoPrice;
     originalPrice = rawMainPrice;
-  }
-
-  if (
-    price !== null &&
-    effectivePromoPrice === null &&
-    (originalPrice === null || Math.abs(originalPrice - price) < 0.01)
-  ) {
-    const euroDiscount = scanForEuroDiscountAmount(raw, false);
-    if (euroDiscount !== null && euroDiscount > 0.01 && euroDiscount < price - 0.01) {
-      originalPrice = price;
-      price = Number((price - euroDiscount).toFixed(2));
-      appliedEuroDiscount = true;
-    }
   }
 
   if (originalPrice !== null && price !== null && originalPrice <= price + 0.009) {
@@ -1104,8 +1101,8 @@ export function normalizeIperalProduct(
     pricing?.discountedPriceUm,
     infos?.promoPriceUm,
     infos?.priceUmPromo,
-    promoObj?.priceUm,
-    promoObj?.priceUmPromo,
+    unitPromoObj?.priceUm,
+    unitPromoObj?.priceUmPromo,
   ]);
 
   let priceUm =
@@ -1158,7 +1155,7 @@ export function normalizeIperalProduct(
         // priceUm already reflects the discounted price
       } else if (snapFull !== null && snapPromo === null) {
         priceUm = Number((price / snapFull).toFixed(2));
-      } else if (appliedEuroDiscount || Math.abs(priceUm - originalPrice) < 0.02 || snapFull !== null || snapPromo === null) {
+      } else if (Math.abs(priceUm - originalPrice) < 0.02 || snapFull !== null || snapPromo === null) {
         priceUm = Number((priceUm * (price / originalPrice)).toFixed(2));
       }
     }
@@ -1166,7 +1163,7 @@ export function normalizeIperalProduct(
 
   const discountPercent = extractDiscountPercent(
     raw,
-    promoObj,
+    unitPromoObj,
     infos,
     price,
     originalPrice,
